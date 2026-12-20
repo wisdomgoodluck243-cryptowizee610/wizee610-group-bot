@@ -520,7 +520,7 @@ def fmt(ev, name, P):
         return f"🛑 SL HIT: {head} | Price: {px(ev['price'])}{rtxt}"
     if t == "BE":
         return f"🛡 STOPPED AT ENTRY: {head} | Price: {px(ev['price'])}{rtxt}"
-      if t == "TRAIL":
+    if t == "TRAIL":
         return f"🏁 TRAILING STOP HIT: {head} | Price: {px(ev['price'])}{rtxt}"
     if t == "FLIP":
         return f"🔄 TREND REVERSED: {head}\nClosed at {px(ev['price'])}{rtxt}"
