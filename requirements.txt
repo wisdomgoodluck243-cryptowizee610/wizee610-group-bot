@@ -2,3 +2,5 @@ numpy
 pandas
 requests
 yfinance
+mplfinance
+matplotlib
