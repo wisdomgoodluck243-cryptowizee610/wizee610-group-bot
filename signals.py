@@ -1,4 +1,13 @@
-"""wizee610 Confluence Trend v3, Python port for GitHub Actions."""
+"""wizee610 Confluence Trend v3, Python port for GitHub Actions.
+
+Signal only. On every run it downloads recent candles, replays the whole indicator
+over them, and sends any NEW event (entry, TP1/2/3, stop, reversal) to Telegram.
+What was already sent is remembered in state.json, which the workflow commits back.
+
+Usage:
+    python signals.py            normal run (needs TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)
+    python signals.py --dry      print the latest events, send nothing, save nothing
+"""
 import json
 import math
 import os
@@ -9,22 +18,27 @@ import numpy as np
 import pandas as pd
 import requests
 
-# ── TELEGRAM CREDENTIALS ─────────────────────────────────────────────────────
-BOT_TOKEN = "9031331092:AAFRmWwh-Ll8h9i7x6IRre48ZQ56cSd3HaE"
-CHAT_ID = "-5499759757"
-
 DEFAULTS = dict(
+    # data
     source="yfinance", ticker="BTC-USD", tf=60, lookback=3000, max_age_bars=3,
-    mode="Trend flip",
+    # signals
+    mode="Trend flip",            # "Both" | "Trend flip" | "Liquidity sweep"
     min_score=3, one_per=True, cooldown=3, gap_skip=True, crypto=False,
-    atr_len=10, atr_mult=4.0, htf_tf=0,
+    # trend trail
+    atr_len=10, atr_mult=4.0, htf_tf=0,   # htf_tf 0 = 4x chart
+    # confluence
     sweep_len=5, ms_len=3, ema_len=50, delta_len=5, vol_len=20, dbl_tol=0.3, dbl_life=30,
+    # filters
     use_adx=True, adx_min=19.0, use_late=True, max_dist=3.0, use_huge=True, huge_mult=2.0,
+    # risk
     sl_buf=0.15, min_risk=0.5, rr1=1.0, rr2=2.0, rr3=3.0, use_be=True, rev_exit=True,
     use_trail=True, trail_mult=2.0, use_re=True, pb_len=20,
+    # support/resistance and higher timeframe lock
     use_sr=True, sr_len=10, sr_dist=1.0, use_lock=True, lock_tf=240,
+    # position size
     balance=1000.0, risk_pct=1.0, contract=1.0, fx=1.0,
-    tick=0.01, digits=2, usd_base=False,
+    # instrument
+    tick=0.01, digits=2, usd_base=False,   # usd_base: pair starts with USD (USDJPY etc), so fx = 1/price
 )
 
 STATE_FILE = "state.json"
@@ -32,6 +46,7 @@ STATE_FILE = "state.json"
 
 # ───────────────────────── indicators ─────────────────────────
 def rma(x, n):
+    """Wilder smoothing, seeded with the simple average of the first n values (like Pine)."""
     x = np.asarray(x, float)
     out = np.full(len(x), np.nan)
     valid = np.where(~np.isnan(x))[0]
@@ -77,6 +92,7 @@ def adx(h, l, c, n=14):
 
 
 def trail(h, l, c, n, mult):
+    """ATR trail (f_trail in the Pine script). Returns the trail line and direction."""
     a = atr(h, l, c, n)
     N = len(c)
     line = np.full(N, np.nan)
@@ -106,6 +122,7 @@ def trail(h, l, c, n, mult):
 
 
 def htf_dirs(df, minutes, P):
+    """Trail direction of the last COMPLETED higher timeframe bar, for every chart bar (no repaint)."""
     ohlc = df[["open", "high", "low", "close"]].resample(f"{int(minutes)}min", origin="epoch").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
     _, dr = trail(ohlc["high"].to_numpy(), ohlc["low"].to_numpy(), ohlc["close"].to_numpy(),
@@ -115,6 +132,7 @@ def htf_dirs(df, minutes, P):
 
 
 def pivots(h, l, L):
+    """Confirmed pivots: value is reported on the bar that confirms it (L bars after the pivot)."""
     N = len(h)
     ph = np.full(N, np.nan)
     pl = np.full(N, np.nan)
@@ -180,6 +198,7 @@ def prepare(df, P):
     top_bar = bot_bar = -10 ** 9
 
     for i in range(N):
+        # liquidity sweeps
         hit = False
         for k in range(len(sw_up) - 1, -1, -1):
             lv = sw_up[k]
@@ -206,6 +225,7 @@ def prepare(df, P):
                 sw_lo.pop(0)
         sweepL[i] = hit
 
+        # market structure
         if not np.isnan(mph[i]):
             last_ph = mph[i]
         if not np.isnan(mpl[i]):
@@ -218,12 +238,14 @@ def prepare(df, P):
             last_pl = np.nan
         ms[i] = ms_t
 
+        # delta estimated from where the candle closes in its range
         rng = h[i] - l[i]
         clv = ((c[i] - l[i]) - (h[i] - c[i])) / rng if rng > 0 else 0.0
         x = clv * (v[i] if v[i] > 0 else 1.0)
         d_prev = x if np.isnan(d_prev) else alpha * x + (1 - alpha) * d_prev
         delta[i] = d_prev
 
+        # double top / bottom
         a = A[i]
         if not np.isnan(sph[i]):
             if not np.isnan(prev_sph) and not np.isnan(a) and abs(sph[i] - prev_sph) <= P["dbl_tol"] * a:
@@ -236,6 +258,7 @@ def prepare(df, P):
         dblT[i] = i - top_bar <= P["dbl_life"]
         dblB[i] = i - bot_bar <= P["dbl_life"]
 
+        # support / resistance room
         clear = True
         for k in range(len(sr_up) - 1, -1, -1):
             lv = sr_up[k]
@@ -313,3 +336,286 @@ def run_engine(df, P):
         adx_ok = (not P["use_adx"]) or AD[i] >= P["adx_min"]
         dist_ok = (not P["use_late"]) or abs(c[i] - E[i]) <= P["max_dist"] * a
         size_ok = (not P["use_huge"]) or (h[i] - l[i]) <= A[i - 1] * P["huge_mult"]
+        hold = P["gap_skip"] and S["brk"][i]
+        ready = (adx_ok and dist_ok and size_ok and not hold
+                 and i > max(P["ema_len"], P["vol_len"]) and i - last_entry > P["cooldown"])
+
+        sc_l = (int(S["hdir"][i] == 1) + int(S["ms"][i] == 1) + int(c[i] > E[i]) + int(S["delta"][i] > 0)
+                + int(S["volok"][i]) + int(S["dblB"][i]))
+        sc_s = (int(S["hdir"][i] == -1) + int(S["ms"][i] == -1) + int(c[i] < E[i]) + int(S["delta"][i] < 0)
+                + int(S["volok"][i]) + int(S["dblT"][i]))
+        allow_l = (not P["use_sr"] or S["roomU"][i]) and (not S["lock_active"] or S["ldir"][i] == 1)
+        allow_s = (not P["use_sr"] or S["roomD"][i]) and (not S["lock_active"] or S["ldir"][i] == -1)
+
+        flip_l = tdir == 1 and prev == -1
+        flip_s = tdir == -1 and prev == 1
+        raw_l = (use_flip and ((tdir == 1) if P["one_per"] else flip_l)) or (use_sweep and S["sweepL"][i])
+        raw_s = (use_flip and ((tdir == -1) if P["one_per"] else flip_s)) or (use_sweep and S["sweepH"][i])
+        sig_l = (ready and raw_l and not raw_s and sc_l >= P["min_score"] and allow_l
+                 and (not P["one_per"] or last_sig != 1))
+        sig_s = (ready and raw_s and not raw_l and sc_s >= P["min_score"] and allow_s
+                 and (not P["one_per"] or last_sig != -1))
+
+        # manage the open trade (if SL and a TP are inside the same candle, SL is first)
+        if pos != 0 and i > entry_bar:
+            stop_hit = l[i] <= sl if pos == 1 else h[i] >= sl
+            if stop_hit:
+                res = banked + (1.0 - hits / 3.0) * pos * (sl - entry) / risk
+                if hits >= 2 and P["use_trail"]:
+                    kind = "TRAIL"
+                elif P["use_be"] and hits > 0:
+                    kind = "BE"
+                else:
+                    kind = "SL"
+                add(kind, i, price=sl, result=res)
+                if P["use_re"] and not re_used and tdir == pos:
+                    armed = pos
+                    arm_bar = i
+                pos = 0
+            else:
+                best = h[i] if pos == 1 else l[i]
+                if hits == 0 and pos * (best - tp1) >= 0:
+                    hits = 1
+                    banked += rr1 / 3.0
+                    add("TP1", i, price=tp1)
+                    if P["use_be"]:
+                        sl = entry
+                if hits == 1 and pos * (best - tp2) >= 0:
+                    hits = 2
+                    banked += rr2 / 3.0
+                    add("TP2", i, price=tp2)
+                if hits == 2 and pos * (best - tp3) >= 0:
+                    hits = 3
+                    banked += rr3 / 3.0
+                    add("TP3", i, price=tp3, result=banked)
+                    pos = 0
+
+        # trailing stop once TP2 is banked
+        if P["use_trail"] and pos != 0 and hits >= 2:
+            cand = c[i] - pos * P["trail_mult"] * a
+            if pos == 1:
+                cand = min(max(cand, tp1), c[i] - tick)
+            else:
+                cand = max(min(cand, tp1), c[i] + tick)
+            cand = rnd(cand)
+            sl = max(sl, cand) if pos == 1 else min(sl, cand)
+
+        if tdir != prev:
+            re_used = False
+            armed = 0
+
+        # close an open trade when the trend turns against it
+        if P["rev_exit"] and P["one_per"] and P["mode"] == "Trend flip" and pos != 0 \
+                and tdir != prev and tdir == -pos:
+            res = banked + (1.0 - hits / 3.0) * pos * (c[i] - entry) / risk
+            add("FLIP", i, price=c[i], result=res)
+            pos = 0
+
+        # new entry
+        can_re = ready and pos == 0 and armed != 0 and tdir == armed and i > arm_bar
+        re_l = (can_re and armed == 1 and l[i] <= PB[i] and c[i] > PB[i] and c[i] > o[i]
+                and sc_l >= P["min_score"] and allow_l)
+        re_s = (can_re and armed == -1 and h[i] >= PB[i] and c[i] < PB[i] and c[i] < o[i]
+                and sc_s >= P["min_score"] and allow_s)
+        want = 1 if sig_l else -1 if sig_s else 1 if re_l else -1 if re_s else 0
+        is_re = (not sig_l and not sig_s) and (re_l or re_s)
+        can_open = want != 0 and (pos == 0 or (P["rev_exit"] and want != pos))
+        if can_open:
+            if pos != 0:
+                res = banked + (1.0 - hits / 3.0) * pos * (c[i] - entry) / risk
+                add("OPPOSITE", i, price=c[i], result=res)
+
+            raw_sl = tl[i]
+            if want == 1 and S["sweepL"][i] and use_sweep:
+                raw_sl = l[i] - P["sl_buf"] * a
+            if want == -1 and S["sweepH"][i] and use_sweep:
+                raw_sl = h[i] + P["sl_buf"] * a
+
+            entry = c[i]
+            risk = max(want * (c[i] - raw_sl), P["min_risk"] * a, tick)
+            risk = max(rnd(risk), tick)
+            sl = entry - want * risk
+            tp1 = entry + want * risk * rr1
+            tp2 = entry + want * risk * rr2
+            tp3 = entry + want * risk * rr3
+            pos = want
+            hits = 0
+            banked = 0.0
+            entry_bar = i
+            armed = 0
+            if is_re:
+                re_used = True
+            last_entry = i
+            last_sig = want
+
+            by_sweep = use_sweep and (S["sweepL"][i] if want == 1 else S["sweepH"][i])
+            add("BUY" if want == 1 else "SELL", i, entry=entry, sl=sl, tp1=tp1, tp2=tp2, tp3=tp3,
+                lots=lots_for(risk, entry), score=sc_l if want == 1 else sc_s, re=is_re, sweep=bool(by_sweep))
+    return ev
+
+
+# ───────────────────────── data ─────────────────────────
+def fetch(P):
+    tf = int(P["tf"])
+    if P["source"] == "kraken":
+        base = tf if tf in (1, 5, 15, 30, 60, 240, 1440) else 60
+        r = requests.get("https://api.kraken.com/0/public/OHLC",
+                         params={"pair": P["ticker"], "interval": base}, timeout=30)
+        r.raise_for_status()
+        res = r.json()
+        if res.get("error"):
+            raise RuntimeError(f"Kraken: {res['error']}")
+        key = [k for k in res["result"] if k != "last"][0]
+        df = pd.DataFrame(res["result"][key],
+                          columns=["t", "open", "high", "low", "close", "vwap", "volume", "n"])
+        df.index = pd.to_datetime(df["t"].astype(int), unit="s", utc=True)
+        df = df[["open", "high", "low", "close", "volume"]].astype(float)
+    else:
+        import yfinance as yf
+        imap = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "60m", 1440: "1d"}
+        pmap = {1: "7d", 5: "60d", 15: "60d", 30: "60d", 60: "730d", 1440: "5y"}
+        base = tf if tf in imap else 60
+        raw = yf.Ticker(P["ticker"]).history(period=pmap[base], interval=imap[base], auto_adjust=False)
+        if raw is None or raw.empty:
+            raise RuntimeError(f"No data returned for {P['ticker']}")
+        df = raw.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].astype(float)
+        df.index = pd.to_datetime(df.index, utc=True)
+    df = df[~df.index.duplicated()].sort_index().dropna(subset=["open", "high", "low", "close"])
+    if base != tf:
+        df = df.resample(f"{tf}min", origin="epoch").agg(
+            {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+        ).dropna(subset=["open"])
+    # keep closed candles only
+    now = pd.Timestamp.now(tz="UTC")
+    df = df[df.index + pd.Timedelta(minutes=tf) <= now]
+    return df.iloc[-int(P["lookback"]):]
+
+
+# ───────────────────────── messages ─────────────────────────
+def tf_label(tf):
+    if tf % 1440 == 0:
+        return f"D{tf // 1440}" if tf > 1440 else "D1"
+    if tf % 60 == 0:
+        return f"H{tf // 60}"
+    return f"M{tf}"
+
+
+def fmt(ev, name, P):
+    d = int(P["digits"])
+
+    def px(x):
+        return f"{x:.{d}f}"
+
+    head = f"{name} ({tf_label(P['tf'])})"
+    t = ev["type"]
+    r = ev.get("result")
+    rtxt = f"\nResult: {r:.2f} R" if r is not None else ""
+    if t in ("BUY", "SELL"):
+        lots = ev["lots"]
+        lot_txt = "Below 0.01, skip" if lots < 0.01 else f"{lots:g}"
+        return (("🟢 BUY " if t == "BUY" else "🔴 SELL ") + ("RE-ENTRY " if ev["re"] else "")
+                + f"{ev['score']}/6: {head}"
+                + f"\nTrigger: {'Liquidity sweep' if ev['sweep'] else 'Trend flip'}"
+                + f"\nEntry: {px(ev['entry'])}\nSL: {px(ev['sl'])}"
+                + f"\nTP1: {px(ev['tp1'])}\nTP2: {px(ev['tp2'])}\nTP3: {px(ev['tp3'])}"
+                + f"\nLot size: {lot_txt}")
+    if t in ("TP1", "TP2", "TP3"):
+        return f"💰 {t} HIT: {head} | Level: {px(ev['price'])}" + (rtxt if t == "TP3" else "")
+    if t == "SL":
+        return f"🛑 SL HIT: {head} | Price: {px(ev['price'])}{rtxt}"
+    if t == "BE":
+        return f"🛡 STOPPED AT ENTRY: {head} | Price: {px(ev['price'])}{rtxt}"
+    if t == "TRAIL":
+        return f"🏁 TRAILING STOP HIT: {head} | Price: {px(ev['price'])}{rtxt}"
+    if t == "FLIP":
+        return f"🔄 TREND REVERSED: {head}\nClosed at {px(ev['price'])}{rtxt}"
+    if t == "OPPOSITE":
+        return f"🔁 OPPOSITE SIGNAL, TRADE CLOSED: {head}\nClosed at {px(ev['price'])}{rtxt}"
+    return f"{t}: {head}"
+
+
+def send_telegram(text):
+    token = os.environ.get("TELEGRAM_TOKEN")
+    chat = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("[no Telegram secrets set] " + text.replace("\n", " | "))
+        return True
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          data={"chat_id": chat, "text": text}, timeout=20)
+        if r.status_code != 200:
+            print(f"Telegram error {r.status_code}: {r.text[:200]}")
+            return False
+        return True
+    except requests.RequestException as e:
+        print(f"Telegram error: {e}")
+        return False
+
+
+# ───────────────────────── main ─────────────────────────
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"sent": {}, "heartbeat": ""}
+
+
+def main():
+    dry = "--dry" in sys.argv
+    with open("config.json") as f:
+        cfg = json.load(f)
+    state = load_state()
+    state.setdefault("sent", {})
+    failed = False
+
+    for sym in cfg["symbols"]:
+        P = {**DEFAULTS, **cfg.get("params", {}), **sym}
+        name = P["name"]
+        try:
+            df = fetch(P)
+            if len(df) < 200:
+                print(f"{name}: only {len(df)} bars, skipping")
+                continue
+            events = run_engine(df, P)
+        except Exception as e:  # keep going with the other symbols
+            print(f"{name}: failed ({e})")
+            failed = True
+            continue
+
+        last_i = len(df) - 1
+        print(f"{name}: {len(df)} bars, last closed bar {df.index[-1]}, {len(events)} events in window")
+
+        if dry:
+            for ev in events[-10:]:
+                print(f"  {ev['time']}  age {last_i - ev['i']}  {fmt(ev, name, P).splitlines()[0]}")
+            continue
+
+        first_run = name not in state["sent"]
+        keys = state["sent"].setdefault(name, [])
+        for ev in events:
+            key = f"{ev['type']}|{ev['time'].isoformat()}"
+            if key in keys:
+                continue
+            if first_run or last_i - ev["i"] > P["max_age_bars"]:
+                keys.append(key)          # old history, mark as seen without sending
+                continue
+            if send_telegram(fmt(ev, name, P)):
+                keys.append(key)
+            else:
+                failed = True             # not marked, will be retried next run
+        state["sent"][name] = keys[-300:]
+        if first_run:
+            print(f"{name}: first run, existing history marked as seen, nothing sent")
+
+    if not dry:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        state["heartbeat"] = today        # one small commit a day keeps the schedule alive
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f, indent=1)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
