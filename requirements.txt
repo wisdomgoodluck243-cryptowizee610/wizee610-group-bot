@@ -4,3 +4,4 @@ requests
 yfinance
 mplfinance
 matplotlib
+six
