@@ -3,7 +3,7 @@
     "balance": 1000,
     "risk_pct": 1.0,
     "lookback": 3000,
-    "max_age_bars": 2
+    "max_age_bars": 20
   },
   "symbols": [
     {
