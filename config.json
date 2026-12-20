@@ -1,0 +1,95 @@
+{
+  "params": {
+    "balance": 1000,
+    "risk_pct": 1.0,
+    "lookback": 3000,
+    "max_age_bars": 20
+  },
+  "symbols": [
+    {
+      "name": "BTCUSD",
+      "ticker": "BTC-USD",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 0.01,
+      "digits": 2,
+      "contract": 1,
+      "crypto": true
+    },
+    {
+      "name": "XAUUSD",
+      "ticker": "GC=F",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 0.01,
+      "digits": 2,
+      "contract": 100
+    },
+    {
+      "name": "EURUSD",
+      "ticker": "EURUSD=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 1e-05,
+      "digits": 5,
+      "contract": 100000
+    },
+    {
+      "name": "GBPUSD",
+      "ticker": "GBPUSD=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 1e-05,
+      "digits": 5,
+      "contract": 100000
+    },
+    {
+      "name": "AUDUSD",
+      "ticker": "AUDUSD=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 1e-05,
+      "digits": 5,
+      "contract": 100000
+    },
+    {
+      "name": "NZDUSD",
+      "ticker": "NZDUSD=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 1e-05,
+      "digits": 5,
+      "contract": 100000
+    },
+    {
+      "name": "USDJPY",
+      "ticker": "USDJPY=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 0.001,
+      "digits": 3,
+      "contract": 100000,
+      "usd_base": true
+    },
+    {
+      "name": "USDCHF",
+      "ticker": "USDCHF=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 1e-05,
+      "digits": 5,
+      "contract": 100000,
+      "usd_base": true
+    },
+    {
+      "name": "USDCAD",
+      "ticker": "USDCAD=X",
+      "source": "yfinance",
+      "tf": 240,
+      "tick": 1e-05,
+      "digits": 5,
+      "contract": 100000,
+      "usd_base": true
+    }
+  ]
+}
