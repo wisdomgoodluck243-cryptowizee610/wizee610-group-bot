@@ -520,4 +520,131 @@ def fmt(ev, name, P):
         return f"🛑 SL HIT: {head} | Price: {px(ev['price'])}{rtxt}"
     if t == "BE":
         return f"🛡 STOPPED AT ENTRY: {head} | Price: {px(ev['price'])}{rtxt}"
-    if t == "TRAIL":
+      if t == "TRAIL":
+        return f"🏁 TRAILING STOP HIT: {head} | Price: {px(ev['price'])}{rtxt}"
+    if t == "FLIP":
+        return f"🔄 TREND REVERSED: {head}\nClosed at {px(ev['price'])}{rtxt}"
+    if t == "OPPOSITE":
+        return f"🔁 OPPOSITE SIGNAL, TRADE CLOSED: {head}\nClosed at {px(ev['price'])}{rtxt}"
+    return f"{t}: {head}"
+
+
+def make_chart(df, ev, name, P):
+    import mplfinance as mpf
+    sub = df.iloc[max(0, ev["i"] - 60):ev["i"] + 1].copy()
+    sub.index.name = "Date"
+    hlines = dict(
+        hlines=[ev["entry"], ev["sl"], ev["tp1"], ev["tp2"], ev["tp3"]],
+        colors=["#2196f3", "#f44336", "#4caf50", "#4caf50", "#4caf50"],
+        linestyle=["-", "--", ":", ":", ":"],
+        linewidths=[1.5, 1.5, 1.2, 1.2, 1.2],
+    )
+    path = "chart.png"
+    mpf.plot(
+        sub, type="candle", style="charles",
+        title=f"\n{name} ({tf_label(P['tf'])}) - {ev['type']} {ev['score']}/6",
+        hlines=hlines, volume=False,
+        savefig=dict(fname=path, dpi=130, bbox_inches="tight")
+    )
+    return path
+
+
+def send_telegram(text, photo_path=None):
+    token = os.environ.get("TELEGRAM_TOKEN")
+    chat = os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat:
+        print("[no Telegram secrets set] " + text.replace("\n", " | "))
+        return True
+    base = "https://api." + "telegram.org/bot" + token
+    try:
+        if photo_path and os.path.exists(photo_path):
+            with open(photo_path, "rb") as img:
+                r = requests.post(
+                    f"{base}/sendPhoto",
+                    data={"chat_id": chat, "caption": text},
+                    files={"photo": img},
+                    timeout=25
+                )
+        else:
+            r = requests.post(
+                f"{base}/sendMessage",
+                data={"chat_id": chat, "text": text},
+                timeout=20
+            )
+        if r.status_code != 200:
+            print(f"Telegram error {r.status_code}: {r.text[:200]}")
+            return False
+        return True
+    except requests.RequestException as e:
+        print(f"Telegram error: {e}")
+        return False
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {"sent": {}, "heartbeat": ""}
+
+
+def main():
+    dry = "--dry" in sys.argv
+    with open("config.json") as f:
+        cfg = json.load(f)
+    state = load_state()
+    state.setdefault("sent", {})
+    failed = False
+
+    for sym in cfg["symbols"]:
+        P = {**DEFAULTS, **cfg.get("params", {}), **sym}
+        name = P["name"]
+        try:
+            df = fetch(P)
+            if len(df) < 200:
+                print(f"{name}: only {len(df)} bars, skipping")
+                continue
+            events = run_engine(df, P)
+        except Exception as e:
+            print(f"{name}: failed ({e})")
+            failed = True
+            continue
+
+        last_i = len(df) - 1
+        print(f"{name}: {len(df)} bars, last closed bar {df.index[-1]}, {len(events)} events in window")
+
+        if dry:
+            for ev in events[-10:]:
+                print(f"  {ev['time']}  age {last_i - ev['i']}  {fmt(ev, name, P).splitlines()[0]}")
+            continue
+
+        first_run = name not in state["sent"]
+        keys = state["sent"].setdefault(name, [])
+        for ev in events:
+            key = f"{ev['type']}|{ev['time'].isoformat()}"
+            if key in keys:
+                continue
+            if first_run or last_i - ev["i"] > P["max_age_bars"]:
+                keys.append(key)
+                continue
+            photo = make_chart(df, ev, name, P) if ev["type"] in ("BUY", "SELL") else None
+            if send_telegram(fmt(ev, name, P), photo):
+                keys.append(key)
+            else:
+                failed = True
+        state["sent"][name] = keys[-300:]
+        if first_run:
+            print(f"{name}: first run, existing history marked as seen, nothing sent")
+
+    if not dry:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        state["heartbeat"] = today
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f, indent=1)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+
